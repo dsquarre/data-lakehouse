@@ -1,0 +1,72 @@
+# Local lakehouse: MinIO (storage) + Nessie (catalog) + Spark (ETL) + Trino (SQL)
+x-s3-env: &s3-env
+  AWS_ACCESS_KEY_ID: admin
+  AWS_SECRET_ACCESS_KEY: password
+  AWS_REGION: us-east-1
+
+services:
+  minio:
+    image: &minio-image pgsty/minio:RELEASE.2026-08-04T00-00-00Z  # community fork; official MinIO images were withdrawn
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: admin
+      MINIO_ROOT_PASSWORD: password
+    ports: ["9000:9000", "9001:9001"]
+    volumes: [minio-data:/data]
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      retries: 20
+
+  minio-init:            # one-shot: create the warehouse bucket
+    image: *minio-image   # fork image also ships mc
+    depends_on: {minio: {condition: service_healthy}}
+    entrypoint: >
+      sh -c "mc alias set local http://minio:9000 admin password &&
+             mc mb -p local/warehouse && echo bucket ready"
+
+  nessie:
+    image: ghcr.io/projectnessie/nessie:0.110.1
+    user: root            # so RocksDB can write to the named volume
+    environment:
+      nessie.version.store.type: ROCKSDB
+      nessie.version.store.persist.rocks.database-path: /nessie/data
+    ports: ["19120:19120"]
+    volumes: [nessie-data:/nessie/data]
+
+  spark-master:
+    build: ./spark
+    image: lakehouse-spark:3.5.10
+    command: /opt/spark/bin/spark-class org.apache.spark.deploy.master.Master
+    environment: *s3-env
+    ports: ["8081:8080", "7077:7077", "4040:4040"]
+    volumes:
+      - ./spark/spark-defaults.conf:/opt/spark/conf/spark-defaults.conf:ro
+      - ./spark/jobs:/opt/jobs:ro
+      - ./data:/data:ro
+    depends_on: [nessie, minio-init]
+
+  spark-worker:
+    image: lakehouse-spark:3.5.10
+    command: /opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker spark://spark-master:7077
+    environment:
+      <<: *s3-env
+      SPARK_WORKER_CORES: "2"
+      SPARK_WORKER_MEMORY: 2g
+    volumes:
+      - ./spark/spark-defaults.conf:/opt/spark/conf/spark-defaults.conf:ro
+      - ./data:/data:ro
+    depends_on: [spark-master]
+
+  trino:
+    image: trinodb/trino:484
+    ports: ["8080:8080"]
+    mem_limit: 3g         # image JVM uses 80% of container RAM
+    volumes:
+      - ./trino/etc/catalog/lakehouse.properties:/etc/trino/catalog/lakehouse.properties:ro
+      - ./trino/etc/catalog/lakehouse_dev.properties:/etc/trino/catalog/lakehouse_dev.properties:ro
+    depends_on: [nessie, minio-init]
+
+volumes:
+  minio-data:
+  nessie-data:
